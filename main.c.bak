@@ -1,0 +1,150 @@
+#include "secscan.h"
+#include "cli.h"
+#include "bot.h"
+#include "log.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+	bot_t *bot;
+	int64_t chat_id;
+} match_ctx_t;
+
+static HANDLE g_stop = NULL;
+
+static BOOL WINAPI on_ctrl_c(DWORD type)
+{
+	(void)type;
+	if (g_stop)
+		SetEvent(g_stop);
+	return TRUE;
+}
+
+static bool on_match(const secscan_match_t *m, void *ud)
+{
+	LOG_INFO(MATCH_FMT, MATCH_ARG(m));
+
+	match_ctx_t *ctx = (match_ctx_t *)ud;
+	if (ctx && ctx->bot)
+	{
+		const char *label = m->label ? m->label : "unknown";
+		const char *path  = m->path ? m->path : "(null)";
+		const char *fnote = m->len > 0 ? "" : " (file match)";
+		const char *hdr   = (m->len > 0 && m->match) ? "Match:\n" : "";
+		const char *data  = m->match ? m->match : "";
+		int dlen          = (int)m->len;
+
+		int total = snprintf(NULL, 0, "[%s]\nFile: %s%s\n%s%.*s",
+		                     label, path, fnote, hdr, dlen, data);
+
+		if (total > 4096)
+		{
+			char *buf = malloc((size_t)total + 1);
+			if (buf)
+			{
+				snprintf(buf, (size_t)total + 1, "[%s]\nFile: %s%s\n%s%.*s",
+				         label, path, fnote, hdr, dlen, data);
+				bot_sendfile(ctx->bot, ctx->chat_id, "match.txt", buf, (size_t)total);
+				free(buf);
+			}
+			else
+			{
+				char msg[4096];
+				snprintf(msg, sizeof(msg), MATCH_FMT, MATCH_ARG(m));
+				bot_send(ctx->bot, ctx->chat_id, msg);
+			}
+		}
+		else if (total >= 0)
+		{
+			char msg[4097];
+			snprintf(msg, sizeof(msg), "[%s]\nFile: %s%s\n%s%.*s",
+			         label, path, fnote, hdr, dlen, data);
+			bot_send(ctx->bot, ctx->chat_id, msg);
+		}
+	}
+
+	return true;
+}
+
+
+
+
+
+int main(int argc, char **argv)
+{
+	cli_args_t args = { 0 };
+	parse_cli(&args, argc, argv);
+
+	log_init();
+	log_sink_t *console = log_console_sink(LOG_LEVEL_TRACE);
+	if (console)
+		log_add_sink(console);
+
+	g_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
+	SetConsoleCtrlHandler(on_ctrl_c, TRUE);
+
+	curl_global_init(CURL_GLOBAL_DEFAULT);
+
+	bot_t bot = { 0 };
+	if (!bot_init(&bot, args.token, NULL, g_stop))
+	{
+		LOG_ERROR("failed to initialize telegram bot");
+		curl_global_cleanup();
+		if (g_stop)
+			CloseHandle(g_stop);
+		log_close();
+		return 1;
+	}
+
+	match_ctx_t match_ctx = {
+		.bot     = &bot,
+		.chat_id = args.chat_id
+	};
+
+	secscan_t scanner = { 0 };
+	secscan_set_max_file_size(&scanner, 10 * 1024 * 1024);
+
+	int loaded = secscan_load_ini(args.rules_ini, &scanner, on_match, &match_ctx);
+	if (loaded < 0)
+	{
+		LOG_ERROR("failed to open rules file: %s", args.rules_ini);
+		secscan_clear(&scanner);
+		bot_destroy(&bot);
+		curl_global_cleanup();
+		if (g_stop)
+			CloseHandle(g_stop);
+		log_close();
+		return 1;
+	}
+	LOG_INFO("loaded %d signatures from %s", loaded, args.rules_ini);
+
+	if (!secscan_start(&scanner, args.start_dir, g_stop))
+	{
+		LOG_ERROR("failed to start scanner");
+		secscan_clear(&scanner);
+		bot_destroy(&bot);
+		curl_global_cleanup();
+		if (g_stop)
+			CloseHandle(g_stop);
+		log_close();
+		return 1;
+	}
+
+	secscan_wait(&scanner);
+
+	LOG_INFO("rules_loaded: %zu\n" STATS_FMT, scanner.signatures.len, STATS_ARG(&scanner.stats));
+	char stats_msg[4096];
+	snprintf(stats_msg, sizeof(stats_msg), STATS_FMT, STATS_ARG(&scanner.stats));
+	bot_send(&bot, args.chat_id, stats_msg);
+
+	secscan_clear(&scanner);
+
+	bot_destroy(&bot);
+	curl_global_cleanup();
+
+	if (g_stop)
+		CloseHandle(g_stop);
+
+	log_close();
+	return 0;
+}
