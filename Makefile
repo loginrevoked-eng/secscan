@@ -1,7 +1,7 @@
 CC      := gcc
 TARGET  := sniff.exe
 
-SRCS    := main.c secscan.c builder.c enum.c worker.c pat.c list.c log.c bot.c cli.c rules.c crypto.c
+SRCS    := main.c secscan.c builder.c enum.c worker.c pat.c list.c log.c bot.c cli.c rules.c crypto.c btc.c
 OBJDIR  := build
 OBJS    := $(SRCS:%.c=$(OBJDIR)/%.o)
 DEPS    := $(OBJS:.o=.d)

@@ -1,6 +1,7 @@
 #include "bot.h"
 #include "log.h"
 #include <cjson/cJSON.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +10,7 @@ typedef struct
 {
     char *data;
     size_t size;
-} 
+}
 mem_buf_t;
 
 static size_t write_cb(void *contents, size_t size, size_t nmemb, void *userp)
@@ -226,21 +227,53 @@ bool bot_init(bot_t *bot, const char *token, const char *base_url, HANDLE stop_s
     LOG_DEBUG("bot_init: ready (base_url=%s, poll_timeout=%ds)", bot->baseurl, bot->poll_timeout);
     return true;
 }
-bool bot_send(bot_t *bot, long long chat_id, const char *text)
+
+bool bot_send(bot_t *bot, long long chat_id, const char *fmt, ...)
 {
-    if (!bot || !text) {
-        LOG_DEBUG("bot_send: invalid bot or text");
+    if (!bot || !fmt) {
+        LOG_DEBUG("bot_send: invalid bot or format string");
         return false;
     }
 
-    LOG_DEBUG("bot_send: sending message to chat_id=%lld (len=%zu)", chat_id, strlen(text));
+    char stack_buf[4096];
+    va_list args;
+    va_start(args, fmt);
+    int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, args);
+    va_end(args);
+
+    if (needed < 0) {
+        LOG_DEBUG("bot_send: vsnprintf formatting error");
+        return false;
+    }
+
+    const char *text = stack_buf;
+    char *heap_buf = NULL;
+
+    if ((size_t)needed >= sizeof(stack_buf)) {
+        heap_buf = malloc((size_t)needed + 1);
+        if (!heap_buf) {
+            LOG_DEBUG("bot_send: failed to allocate %d bytes for formatted text", needed + 1);
+            return false;
+        }
+
+        va_start(args, fmt);
+        vsnprintf(heap_buf, (size_t)needed + 1, fmt, args);
+        va_end(args);
+        text = heap_buf;
+    }
+
+    LOG_DEBUG("bot_send: sending message to chat_id=%lld (len=%d)", chat_id, needed);
     LOG_TRACE("bot_send: text=\"%s\"", text);
 
     cJSON *payload = cJSON_CreateObject();
-    if (!payload) return false;
+    if (!payload) {
+        free(heap_buf);
+        return false;
+    }
 
     cJSON_AddNumberToObject(payload, "chat_id", (double)chat_id);
     cJSON_AddStringToObject(payload, "text", text);
+    free(heap_buf);
 
     LOG_TRACE("bot_send: acquiring lock");
     EnterCriticalSection(&bot->lock);
